@@ -1,0 +1,1332 @@
+{
+  "title": "Pod CPU 保底与线程池阶段协调器 — 对比实验结果",
+  "config": {
+    "seed": 20261202,
+    "horizon": 620,
+    "cut_at": 200,
+    "drain_max_ticks": 20000,
+    "cap_initial_mcpu": 8000,
+    "cap_after_mcpu": 5000,
+    "api_floor_mcpu": 1500,
+    "batch_floor_mcpu": 1500,
+    "short_pool_id": "api.short",
+    "long_pool_id": "batch.long",
+    "short_share_mcpu": 500,
+    "long_share_mcpu": 500,
+    "short_min_workers": 3,
+    "short_max_workers": 14,
+    "long_min_workers": 3,
+    "long_max_workers": 8,
+    "queue_max": 200000,
+    "short_idle_timeout": 6,
+    "long_idle_timeout": null,
+    "short_rate_per_tick": 2.0,
+    "short_duration": [
+      1,
+      4
+    ],
+    "long_rate_per_tick": 0.16,
+    "long_duration": [
+      20,
+      60
+    ],
+    "short_traffic": "short",
+    "long_traffic": "long"
+  },
+  "trace_stats": {
+    "total": 1367,
+    "short": {
+      "count": 1266,
+      "arrival_min": 0,
+      "arrival_max": 619,
+      "duration_min": 1,
+      "duration_max": 4,
+      "duration_mean": 2.56
+    },
+    "long": {
+      "count": 101,
+      "arrival_min": 3,
+      "arrival_max": 601,
+      "duration_min": 20,
+      "duration_max": 60,
+      "duration_mean": 39.39
+    }
+  },
+  "determinism": {
+    "series_md5_run_a": "2059938665973bfbb361ad7a96f2c31f",
+    "series_md5_run_b": "2059938665973bfbb361ad7a96f2c31f",
+    "match": true,
+    "ticks_a": 815,
+    "ticks_b": 815
+  },
+  "walkthroughs": [
+    {
+      "title": "规则二：借用额度绑定线程生命周期，线程退出前不得算作他人保底",
+      "checks": [
+        {
+          "name": "任务结束但贷款未释放（线程仍存活）",
+          "passed": true,
+          "detail": "loan_total=3000 mCPU"
+        },
+        {
+          "name": "保底增配被 LOAN_ENCUMBERED 拒绝",
+          "passed": true,
+          "detail": "cannot count 3000 mCPU as the floor of container 'etl' yet: 3000 mCPU is still pinned by live borrowing threads; it is releasable only when those threads exit"
+        },
+        {
+          "name": "阻塞原因明细携带持有额度的存活线程",
+          "passed": true,
+          "detail": "{'container': 'etl', 'delta_mcpu': 3000, 'headroom_after_loans_mcpu': 1000, 'loan_total_mcpu': 3000, 'encumbering_loans': [{'loan_id': 'loan-00001', 'container': 'web', 'pool_id': 'web.short', 'thread_id': 3, 'amount_mcpu': 1000, 'created_at': 1, 'state': 'active', 'released_at': None, 'release_reason': 'thread_exited'}, {'loan_id': 'loan-00002', 'container': 'web', 'pool_id': 'web.short', 'thread_id': 4, 'amount_mcpu': 1000, 'created_at': 1, 'state': 'active', 'released_at': None, 'release_reason': 'thread_exited'}, {'loan_id': 'loan-00003', 'container': 'web', 'pool_id': 'web.short', 'thread_id': 5, 'amount_mcpu': 1000, 'created_at': 1, 'state': 'active', 'released_at': None, 'release_reason': 'thread_exited'}]}"
+        },
+        {
+          "name": "立即压缩退出的全部是借额线程，保底线程未受影响",
+          "passed": true,
+          "detail": "action={'pool_id': 'web.short', 'requested_target': 2, 'before_alive': 5, 'immediate_retired': 3, 'deferred': 0, 'deferred_worker_ids': [], 'immediate_worker_ids': [3, 4, 5], 'immediate_floor': 0, 'deferred_floor': 0, 'blocks': [{'code': 'shrink_immediate', 'message': 'pool web.short: retired 3 idle worker(s) immediately towards target 2 (floor threads touched: 0)', 'now': 4, 'details': {'pool_id': 'web.short', 'retired': 3, 'worker_ids': [3, 4, 5], 'immediate_floor': 0, 'reason': 'phase_idle_reclaim'}}]}"
+        },
+        {
+          "name": "线程退出后保底增配成功且不超过 Pod 上限",
+          "passed": true,
+          "detail": "floors={'web': 2000, 'etl': 5000}"
+        }
+      ],
+      "steps": [
+        {
+          "title": "初始：Pod 上限 8000m；web/etl 保底各 2000m（合计 4000）",
+          "cap_mcpu": 8000,
+          "floors": {
+            "web": 2000,
+            "etl": 2000
+          },
+          "loan_total_mcpu": 3000,
+          "ledger_free_mcpu": 1000,
+          "loan_thread_ids": [
+            3,
+            4,
+            5
+          ]
+        },
+        {
+          "title": "短任务已完成，但借额度线程仍然存活（IDLE 待在池中）",
+          "task_status": "completed",
+          "borrower_thread_id": 3,
+          "worker_state": "idle",
+          "web_effective_quota_mcpu": 5000,
+          "web_loan_held_mcpu": 3000,
+          "loan_state": "active"
+        },
+        {
+          "title": "尝试把 3000m 记作 etl 的保底 → 必须被阻塞",
+          "requested_delta_mcpu": 3000,
+          "accepted": false,
+          "block_code": "loan_encumbered",
+          "block_message": "cannot count 3000 mCPU as the floor of container 'etl' yet: 3000 mCPU is still pinned by live borrowing threads; it is releasable only when those threads exit",
+          "encumbering_threads": [
+            3,
+            4,
+            5
+          ]
+        },
+        {
+          "title": "短任务池立即压缩：3 个空闲借额线程退出（保底线程保留）",
+          "immediate_retired": 3,
+          "immediate_floor_touched": 0,
+          "retired_thread_ids": [
+            3,
+            4,
+            5
+          ],
+          "loans_still_active_threads": [],
+          "loan_total_mcpu": 0
+        },
+        {
+          "title": "借额线程退出后，再次申请 etl +3000m 保底 → 生效",
+          "accepted": true,
+          "etl_floor_mcpu": 5000,
+          "floor_total_mcpu": 7000,
+          "cap_mcpu": 8000
+        }
+      ]
+    },
+    {
+      "title": "规则三：配额调小——立即压缩的短任务池 vs 只能排空的长任务池",
+      "checks": [
+        {
+          "name": "短任务池被立即压缩：2 个空闲借额线程当场退出",
+          "passed": true,
+          "detail": "{'pool_id': 'web.short', 'requested_target': 2, 'before_alive': 4, 'immediate_retired': 2, 'deferred': 0, 'deferred_worker_ids': [], 'immediate_worker_ids': [3, 4], 'immediate_floor': 0, 'deferred_floor': 0, 'blocks': [{'code': 'shrink_immediate', 'message': 'pool web.short: retired 2 idle worker(s) immediately towards target 2 (floor threads touched: 0)', 'now': 10, 'details': {'pool_id': 'web.short', 'retired': 2, 'worker_ids': [3, 4], 'immediate_floor': 0, 'reason': 'cap 8000 -> 4000'}}]}"
+        },
+        {
+          "name": "长任务池只能排空：2 个忙借额线程被标记，阻塞原因为 DRAIN_PENDING",
+          "passed": true,
+          "detail": "{'pool_id': 'etl.long', 'requested_target': 2, 'before_alive': 4, 'immediate_retired': 0, 'deferred': 2, 'deferred_worker_ids': [3, 4], 'immediate_worker_ids': [], 'immediate_floor': 0, 'deferred_floor': 0, 'blocks': [{'code': 'shrink_drain_pending', 'message': 'pool etl.long: 2 busy worker(s) cannot be killed mid-task; shrink completes only after their tasks end (worst-case ETA ~32 ticks; floor threads marked: 0)', 'now': 10, 'details': {'pool_id': 'etl.long', 'deferred': 2, 'worker_ids': [3, 4], 'eta_ticks': 32, 'deferred_floor': 0, 'running': 4, 'reason': 'cap 8000 -> 4000'}}]}"
+        },
+        {
+          "name": "调额后存在瞬时超承诺并给出 CAP_TRANSIENT_OVERCOMMIT 原因",
+          "passed": true,
+          "detail": "overcommit=2000, codes=['cap_transient_overcommit', 'shrink_immediate', 'shrink_drain_pending']"
+        },
+        {
+          "name": "保底线程在两个池中都未被压缩",
+          "passed": true,
+          "detail": "pools=[{'pool_id': 'web.short', 'container': 'web', 'phase': 'short_burst', 'kind': 'elastic_immediate', 'min_workers': 2, 'max_workers': 10, 'share_mcpu': 1000, 'alive': 2, 'idle': 2, 'running': 0, 'queued': 0, 'pending_exit': 0, 'target_workers': 2, 'loan_threads': 0, 'loan_mcpu': 0, 'running_demand_mcpu': 0, 'drain_eta_ticks': None, 'compressibility': 'immediate', 'blocks': [{'code': 'shrink_immediate', 'message': 'pool web.short: retired 2 idle worker(s) immediately towards target 2 (floor threads touched: 0)', 'now': 10, 'details': {'pool_id': 'web.short', 'retired': 2, 'worker_ids': [3, 4], 'immediate_floor': 0, 'reason': 'cap 8000 -> 4000'}}]}, {'pool_id': 'etl.long', 'container': 'etl', 'phase': 'long_steady', 'kind': 'drain_only', 'min_workers': 2, 'max_workers': 6, 'share_mcpu': 1000, 'alive': 4, 'idle': 0, 'running': 4, 'queued': 0, 'pending_exit': 2, 'target_workers': 2, 'loan_threads': 2, 'loan_mcpu': 2000, 'running_demand_mcpu': 4000, 'drain_eta_ticks': 32, 'compressibility': 'drain', 'blocks': [{'code': 'shrink_drain_pending', 'message': 'pool etl.long: 2 busy worker(s) cannot be killed mid-task; shrink completes only after their tasks end (worst-case ETA ~32 ticks; floor threads marked: 0)', 'now': 10, 'details': {'pool_id': 'etl.long', 'deferred': 2, 'worker_ids': [3, 4], 'eta_ticks': 32, 'deferred_floor': 0, 'running': 4, 'reason': 'cap 8000 -> 4000'}}]}]"
+        },
+        {
+          "name": "排空完成后账本收敛（committed <= cap，无待退出线程）",
+          "passed": true,
+          "detail": "snapshot={'now': 43, 'cap_mcpu': 4000, 'floor_total_requested_mcpu': 4000, 'floor_total_effective_mcpu': 4000, 'loan_total_mcpu': 0, 'committed_mcpu': 4000, 'ledger_free_mcpu': 0, 'overcommit_mcpu': 0, 'converged': True, 'containers': [{'container': 'web', 'floor_requested_mcpu': 2000, 'floor_effective_mcpu': 2000, 'loan_held_mcpu': 0, 'loan_threads': 0, 'effective_quota_mcpu': 2000, 'running_demand_mcpu': 0, 'pools': ['web.short']}, {'container': 'etl', 'floor_requested_mcpu': 2000, 'floor_effective_mcpu': 2000, 'loan_held_mcpu': 0, 'loan_threads': 0, 'effective_quota_mcpu': 2000, 'running_demand_mcpu': 0, 'pools': ['etl.long']}], 'pools': [{'pool_id': 'web.short', 'container': 'web', 'phase': 'short_burst', 'kind': 'elastic_immediate', 'min_workers': 2, 'max_workers': 10, 'share_mcpu': 1000, 'alive': 2, 'idle': 2, 'running': 0, 'queued': 0, 'pending_exit': 0, 'target_workers': 2, 'loan_threads': 0, 'loan_mcpu': 0, 'running_demand_mcpu': 0, 'drain_eta_ticks': None, 'compressibility': 'immediate', 'blocks': []}, {'pool_id': 'etl.long', 'container': 'etl', 'phase': 'long_steady', 'kind': 'drain_only', 'min_workers': 2, 'max_workers': 6, 'share_mcpu': 1000, 'alive': 2, 'idle': 2, 'running': 0, 'queued': 0, 'pending_exit': 0, 'target_workers': 2, 'loan_threads': 0, 'loan_mcpu': 0, 'running_demand_mcpu': 0, 'drain_eta_ticks': None, 'compressibility': 'immediate', 'blocks': []}], 'active_blocks': [], 'block_counts': {}}"
+        }
+      ],
+      "steps": [
+        {
+          "title": "调额前状态：web 4 线程全空闲；etl 4 线程全忙（长任务剩余约 32 ticks）",
+          "web": {
+            "alive": 4,
+            "idle": 4,
+            "running": 0
+          },
+          "etl": {
+            "alive": 4,
+            "idle": 0,
+            "running": 4,
+            "max_remaining": 32
+          },
+          "loan_total_mcpu": 4000,
+          "cap_mcpu": 8000
+        },
+        {
+          "title": "配额 8000m → 4000m，协调器给出分级动作与阻塞原因",
+          "targets": {
+            "web.short": 2,
+            "etl.long": 2
+          },
+          "web_action": {
+            "pool_id": "web.short",
+            "requested_target": 2,
+            "before_alive": 4,
+            "immediate_retired": 2,
+            "deferred": 0,
+            "deferred_worker_ids": [],
+            "immediate_worker_ids": [
+              3,
+              4
+            ],
+            "immediate_floor": 0,
+            "deferred_floor": 0,
+            "blocks": [
+              {
+                "code": "shrink_immediate",
+                "message": "pool web.short: retired 2 idle worker(s) immediately towards target 2 (floor threads touched: 0)",
+                "now": 10,
+                "details": {
+                  "pool_id": "web.short",
+                  "retired": 2,
+                  "worker_ids": [
+                    3,
+                    4
+                  ],
+                  "immediate_floor": 0,
+                  "reason": "cap 8000 -> 4000"
+                }
+              }
+            ]
+          },
+          "etl_action": {
+            "pool_id": "etl.long",
+            "requested_target": 2,
+            "before_alive": 4,
+            "immediate_retired": 0,
+            "deferred": 2,
+            "deferred_worker_ids": [
+              3,
+              4
+            ],
+            "immediate_worker_ids": [],
+            "immediate_floor": 0,
+            "deferred_floor": 0,
+            "blocks": [
+              {
+                "code": "shrink_drain_pending",
+                "message": "pool etl.long: 2 busy worker(s) cannot be killed mid-task; shrink completes only after their tasks end (worst-case ETA ~32 ticks; floor threads marked: 0)",
+                "now": 10,
+                "details": {
+                  "pool_id": "etl.long",
+                  "deferred": 2,
+                  "worker_ids": [
+                    3,
+                    4
+                  ],
+                  "eta_ticks": 32,
+                  "deferred_floor": 0,
+                  "running": 4,
+                  "reason": "cap 8000 -> 4000"
+                }
+              }
+            ]
+          },
+          "decision_blocks": [
+            {
+              "code": "shrink_immediate",
+              "message": "pool web.short: retired 2 idle worker(s) immediately towards target 2 (floor threads touched: 0)",
+              "now": 10,
+              "details": {
+                "pool_id": "web.short",
+                "retired": 2,
+                "worker_ids": [
+                  3,
+                  4
+                ],
+                "immediate_floor": 0,
+                "reason": "cap 8000 -> 4000"
+              }
+            },
+            {
+              "code": "shrink_drain_pending",
+              "message": "pool etl.long: 2 busy worker(s) cannot be killed mid-task; shrink completes only after their tasks end (worst-case ETA ~32 ticks; floor threads marked: 0)",
+              "now": 10,
+              "details": {
+                "pool_id": "etl.long",
+                "deferred": 2,
+                "worker_ids": [
+                  3,
+                  4
+                ],
+                "eta_ticks": 32,
+                "deferred_floor": 0,
+                "running": 4,
+                "reason": "cap 8000 -> 4000"
+              }
+            },
+            {
+              "code": "cap_transient_overcommit",
+              "message": "committed quota 6000 mCPU exceeds cap 4000 mCPU by 2000 mCPU (in-flight tasks / threads draining)",
+              "now": 10,
+              "details": {
+                "cap_mcpu": 4000,
+                "floor_total_mcpu": 4000,
+                "loan_total_mcpu": 2000,
+                "committed_mcpu": 6000,
+                "ledger_free_mcpu": -2000,
+                "overcommit_mcpu": 2000
+              }
+            }
+          ],
+          "snapshot": {
+            "cap": 4000,
+            "committed": 6000,
+            "overcommit": 2000,
+            "converged": false,
+            "active_codes": [
+              "cap_transient_overcommit",
+              "shrink_immediate",
+              "shrink_drain_pending"
+            ]
+          }
+        },
+        {
+          "title": "长任务结束、被标记线程退出后：贷款释放，配额收敛到新上限",
+          "etl_alive": 2,
+          "etl_pending_exit": 0,
+          "loan_total_mcpu": 0,
+          "committed_mcpu": 4000,
+          "overcommit_mcpu": 0,
+          "converged": true,
+          "active_codes": []
+        }
+      ]
+    }
+  ],
+  "policies": {
+    "baseline": {
+      "label": "baseline_no_cut",
+      "policy": "none",
+      "end_tick": 671,
+      "drained": true,
+      "class_metrics": {
+        "short": {
+          "traffic": "short",
+          "arrivals": 1266,
+          "admitted": 1266,
+          "completed": 1266,
+          "rejected": 0,
+          "unfinished": 0,
+          "rejection_rate": 0.0,
+          "reject_reasons": {},
+          "latency_ticks": {
+            "count": 1266,
+            "mean": 2.68,
+            "p50": 3.0,
+            "p95": 4.0,
+            "p99": 6.0,
+            "max": 8
+          },
+          "queue_wait_ticks": {
+            "count": 1266,
+            "mean": 0.12,
+            "p50": 0.0,
+            "p95": 1.0,
+            "p99": 3.0,
+            "max": 5
+          },
+          "service_ticks": {
+            "count": 1266,
+            "mean": 2.56,
+            "p50": 3.0,
+            "p95": 4.0,
+            "p99": 4.0,
+            "max": 4
+          },
+          "waited_over_10_ticks": 0
+        },
+        "long": {
+          "traffic": "long",
+          "arrivals": 101,
+          "admitted": 101,
+          "completed": 101,
+          "rejected": 0,
+          "unfinished": 0,
+          "rejection_rate": 0.0,
+          "reject_reasons": {},
+          "latency_ticks": {
+            "count": 101,
+            "mean": 41.71,
+            "p50": 41.0,
+            "p95": 60.0,
+            "p99": 65.0,
+            "max": 70
+          },
+          "queue_wait_ticks": {
+            "count": 101,
+            "mean": 2.33,
+            "p50": 0.0,
+            "p95": 13.0,
+            "p99": 16.0,
+            "max": 16
+          },
+          "service_ticks": {
+            "count": 101,
+            "mean": 39.39,
+            "p50": 40.0,
+            "p95": 57.0,
+            "p99": 59.0,
+            "max": 60
+          },
+          "waited_over_10_ticks": 10
+        }
+      },
+      "accounting": {
+        "cap_initial_mcpu": 8000,
+        "cap_after_mcpu": 8000,
+        "cut_at": 200,
+        "end_tick": 671,
+        "demand_peak_mcpu": 8000,
+        "demand_over_cap_tick_points": 0,
+        "demand_max_excess_mcpu": 0,
+        "accounting_overcommit_tick_points": 0,
+        "accounting_max_overcommit_mcpu": 0,
+        "demand_converge_tick": 200,
+        "accounting_converge_tick": 200,
+        "loan_total_at_end_mcpu": 2500,
+        "committed_at_end_mcpu": 5500,
+        "snapshot_converged": true,
+        "active_block_codes_at_end": [],
+        "coordinator_block_counts": {
+          "no_free_quota": 71
+        },
+        "final_pools": [
+          {
+            "pool_id": "api.short",
+            "container": "api",
+            "phase": "short_burst",
+            "kind": "elastic_immediate",
+            "min_workers": 3,
+            "max_workers": 14,
+            "share_mcpu": 500,
+            "alive": 3,
+            "idle": 3,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 8,
+            "loan_threads": 0,
+            "loan_mcpu": 0,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          },
+          {
+            "pool_id": "batch.long",
+            "container": "batch",
+            "phase": "long_steady",
+            "kind": "drain_only",
+            "min_workers": 3,
+            "max_workers": 8,
+            "share_mcpu": 500,
+            "alive": 8,
+            "idle": 8,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 8,
+            "loan_threads": 5,
+            "loan_mcpu": 2500,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          }
+        ]
+      },
+      "cut_decision": {
+        "now": 200,
+        "old_cap_mcpu": 8000,
+        "cap_mcpu": 8000,
+        "policy": "none",
+        "effective_floors_mcpu": {
+          "api": 1500,
+          "batch": 1500
+        },
+        "targets": {
+          "api.short": 8,
+          "batch.long": 8
+        },
+        "actions": [],
+        "blocks": [],
+        "converged_now": true
+      },
+      "final_snapshot": {
+        "now": 671,
+        "cap_mcpu": 8000,
+        "floor_total_requested_mcpu": 3000,
+        "floor_total_effective_mcpu": 3000,
+        "loan_total_mcpu": 2500,
+        "committed_mcpu": 5500,
+        "ledger_free_mcpu": 2500,
+        "overcommit_mcpu": 0,
+        "converged": true,
+        "containers": [
+          {
+            "container": "api",
+            "floor_requested_mcpu": 1500,
+            "floor_effective_mcpu": 1500,
+            "loan_held_mcpu": 0,
+            "loan_threads": 0,
+            "effective_quota_mcpu": 1500,
+            "running_demand_mcpu": 0,
+            "pools": [
+              "api.short"
+            ]
+          },
+          {
+            "container": "batch",
+            "floor_requested_mcpu": 1500,
+            "floor_effective_mcpu": 1500,
+            "loan_held_mcpu": 2500,
+            "loan_threads": 5,
+            "effective_quota_mcpu": 4000,
+            "running_demand_mcpu": 0,
+            "pools": [
+              "batch.long"
+            ]
+          }
+        ],
+        "pools": [
+          {
+            "pool_id": "api.short",
+            "container": "api",
+            "phase": "short_burst",
+            "kind": "elastic_immediate",
+            "min_workers": 3,
+            "max_workers": 14,
+            "share_mcpu": 500,
+            "alive": 3,
+            "idle": 3,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 8,
+            "loan_threads": 0,
+            "loan_mcpu": 0,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          },
+          {
+            "pool_id": "batch.long",
+            "container": "batch",
+            "phase": "long_steady",
+            "kind": "drain_only",
+            "min_workers": 3,
+            "max_workers": 8,
+            "share_mcpu": 500,
+            "alive": 8,
+            "idle": 8,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 8,
+            "loan_threads": 5,
+            "loan_mcpu": 2500,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          }
+        ],
+        "active_blocks": [],
+        "block_counts": {
+          "no_free_quota": 71
+        }
+      }
+    },
+    "shrink": {
+      "label": "shrink_threads",
+      "policy": "shrink_threads",
+      "end_tick": 814,
+      "drained": true,
+      "class_metrics": {
+        "short": {
+          "traffic": "short",
+          "arrivals": 1266,
+          "admitted": 1266,
+          "completed": 1266,
+          "rejected": 0,
+          "unfinished": 0,
+          "rejection_rate": 0.0,
+          "reject_reasons": {},
+          "latency_ticks": {
+            "count": 1266,
+            "mean": 9.21,
+            "p50": 3.0,
+            "p95": 37.75,
+            "p99": 44.34999999999991,
+            "max": 47
+          },
+          "queue_wait_ticks": {
+            "count": 1266,
+            "mean": 6.65,
+            "p50": 0.0,
+            "p95": 35.0,
+            "p99": 42.0,
+            "max": 45
+          },
+          "service_ticks": {
+            "count": 1266,
+            "mean": 2.56,
+            "p50": 3.0,
+            "p95": 4.0,
+            "p99": 4.0,
+            "max": 4
+          },
+          "waited_over_10_ticks": 285
+        },
+        "long": {
+          "traffic": "long",
+          "arrivals": 101,
+          "admitted": 101,
+          "completed": 101,
+          "rejected": 0,
+          "unfinished": 0,
+          "rejection_rate": 0.0,
+          "reject_reasons": {},
+          "latency_ticks": {
+            "count": 101,
+            "mean": 94.75,
+            "p50": 94.0,
+            "p95": 179.0,
+            "p99": 200.0,
+            "max": 213
+          },
+          "queue_wait_ticks": {
+            "count": 101,
+            "mean": 55.37,
+            "p50": 51.0,
+            "p95": 138.0,
+            "p99": 155.0,
+            "max": 156
+          },
+          "service_ticks": {
+            "count": 101,
+            "mean": 39.39,
+            "p50": 40.0,
+            "p95": 57.0,
+            "p99": 59.0,
+            "max": 60
+          },
+          "waited_over_10_ticks": 62
+        }
+      },
+      "accounting": {
+        "cap_initial_mcpu": 8000,
+        "cap_after_mcpu": 5000,
+        "cut_at": 200,
+        "end_tick": 814,
+        "demand_peak_mcpu": 8000,
+        "demand_over_cap_tick_points": 11,
+        "demand_max_excess_mcpu": 1500,
+        "accounting_overcommit_tick_points": 12,
+        "accounting_max_overcommit_mcpu": 1500,
+        "demand_converge_tick": 210,
+        "accounting_converge_tick": 212,
+        "loan_total_at_end_mcpu": 2000,
+        "committed_at_end_mcpu": 5000,
+        "snapshot_converged": true,
+        "active_block_codes_at_end": [],
+        "coordinator_block_counts": {
+          "no_free_quota": 23
+        },
+        "final_pools": [
+          {
+            "pool_id": "api.short",
+            "container": "api",
+            "phase": "short_burst",
+            "kind": "elastic_immediate",
+            "min_workers": 3,
+            "max_workers": 14,
+            "share_mcpu": 500,
+            "alive": 5,
+            "idle": 5,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 5,
+            "loan_threads": 2,
+            "loan_mcpu": 1000,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          },
+          {
+            "pool_id": "batch.long",
+            "container": "batch",
+            "phase": "long_steady",
+            "kind": "drain_only",
+            "min_workers": 3,
+            "max_workers": 8,
+            "share_mcpu": 500,
+            "alive": 5,
+            "idle": 5,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 5,
+            "loan_threads": 2,
+            "loan_mcpu": 1000,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          }
+        ]
+      },
+      "cut_decision": {
+        "now": 200,
+        "old_cap_mcpu": 8000,
+        "cap_mcpu": 5000,
+        "policy": "shrink_threads",
+        "effective_floors_mcpu": {
+          "api": 1500,
+          "batch": 1500
+        },
+        "targets": {
+          "api.short": 5,
+          "batch.long": 5
+        },
+        "actions": [
+          {
+            "pool_id": "api.short",
+            "requested_target": 5,
+            "before_alive": 8,
+            "immediate_retired": 0,
+            "deferred": 3,
+            "deferred_worker_ids": [
+              27,
+              38,
+              39
+            ],
+            "immediate_worker_ids": [],
+            "immediate_floor": 0,
+            "deferred_floor": 0,
+            "blocks": [
+              {
+                "code": "shrink_drain_pending",
+                "message": "pool api.short: 3 busy worker(s) cannot be killed mid-task; shrink completes only after their tasks end (worst-case ETA ~1 ticks; floor threads marked: 0)",
+                "now": 200,
+                "details": {
+                  "pool_id": "api.short",
+                  "deferred": 3,
+                  "worker_ids": [
+                    27,
+                    38,
+                    39
+                  ],
+                  "eta_ticks": 1,
+                  "deferred_floor": 0,
+                  "running": 8,
+                  "reason": "cap 8000 -> 5000"
+                }
+              }
+            ]
+          },
+          {
+            "pool_id": "batch.long",
+            "requested_target": 5,
+            "before_alive": 8,
+            "immediate_retired": 0,
+            "deferred": 3,
+            "deferred_worker_ids": [
+              8,
+              7,
+              4
+            ],
+            "immediate_worker_ids": [],
+            "immediate_floor": 0,
+            "deferred_floor": 0,
+            "blocks": [
+              {
+                "code": "shrink_drain_pending",
+                "message": "pool batch.long: 3 busy worker(s) cannot be killed mid-task; shrink completes only after their tasks end (worst-case ETA ~13 ticks; floor threads marked: 0)",
+                "now": 200,
+                "details": {
+                  "pool_id": "batch.long",
+                  "deferred": 3,
+                  "worker_ids": [
+                    8,
+                    7,
+                    4
+                  ],
+                  "eta_ticks": 13,
+                  "deferred_floor": 0,
+                  "running": 8,
+                  "reason": "cap 8000 -> 5000"
+                }
+              }
+            ]
+          }
+        ],
+        "blocks": [
+          {
+            "code": "shrink_drain_pending",
+            "message": "pool api.short: 3 busy worker(s) cannot be killed mid-task; shrink completes only after their tasks end (worst-case ETA ~1 ticks; floor threads marked: 0)",
+            "now": 200,
+            "details": {
+              "pool_id": "api.short",
+              "deferred": 3,
+              "worker_ids": [
+                27,
+                38,
+                39
+              ],
+              "eta_ticks": 1,
+              "deferred_floor": 0,
+              "running": 8,
+              "reason": "cap 8000 -> 5000"
+            }
+          },
+          {
+            "code": "shrink_drain_pending",
+            "message": "pool batch.long: 3 busy worker(s) cannot be killed mid-task; shrink completes only after their tasks end (worst-case ETA ~13 ticks; floor threads marked: 0)",
+            "now": 200,
+            "details": {
+              "pool_id": "batch.long",
+              "deferred": 3,
+              "worker_ids": [
+                8,
+                7,
+                4
+              ],
+              "eta_ticks": 13,
+              "deferred_floor": 0,
+              "running": 8,
+              "reason": "cap 8000 -> 5000"
+            }
+          },
+          {
+            "code": "cap_transient_overcommit",
+            "message": "committed quota 8000 mCPU exceeds cap 5000 mCPU by 3000 mCPU (in-flight tasks / threads draining)",
+            "now": 200,
+            "details": {
+              "cap_mcpu": 5000,
+              "floor_total_mcpu": 3000,
+              "loan_total_mcpu": 5000,
+              "committed_mcpu": 8000,
+              "ledger_free_mcpu": -3000,
+              "overcommit_mcpu": 3000
+            }
+          }
+        ],
+        "converged_now": false
+      },
+      "final_snapshot": {
+        "now": 814,
+        "cap_mcpu": 5000,
+        "floor_total_requested_mcpu": 3000,
+        "floor_total_effective_mcpu": 3000,
+        "loan_total_mcpu": 2000,
+        "committed_mcpu": 5000,
+        "ledger_free_mcpu": 0,
+        "overcommit_mcpu": 0,
+        "converged": true,
+        "containers": [
+          {
+            "container": "api",
+            "floor_requested_mcpu": 1500,
+            "floor_effective_mcpu": 1500,
+            "loan_held_mcpu": 1000,
+            "loan_threads": 2,
+            "effective_quota_mcpu": 2500,
+            "running_demand_mcpu": 0,
+            "pools": [
+              "api.short"
+            ]
+          },
+          {
+            "container": "batch",
+            "floor_requested_mcpu": 1500,
+            "floor_effective_mcpu": 1500,
+            "loan_held_mcpu": 1000,
+            "loan_threads": 2,
+            "effective_quota_mcpu": 2500,
+            "running_demand_mcpu": 0,
+            "pools": [
+              "batch.long"
+            ]
+          }
+        ],
+        "pools": [
+          {
+            "pool_id": "api.short",
+            "container": "api",
+            "phase": "short_burst",
+            "kind": "elastic_immediate",
+            "min_workers": 3,
+            "max_workers": 14,
+            "share_mcpu": 500,
+            "alive": 5,
+            "idle": 5,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 5,
+            "loan_threads": 2,
+            "loan_mcpu": 1000,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          },
+          {
+            "pool_id": "batch.long",
+            "container": "batch",
+            "phase": "long_steady",
+            "kind": "drain_only",
+            "min_workers": 3,
+            "max_workers": 8,
+            "share_mcpu": 500,
+            "alive": 5,
+            "idle": 5,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 5,
+            "loan_threads": 2,
+            "loan_mcpu": 1000,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          }
+        ],
+        "active_blocks": [],
+        "block_counts": {
+          "no_free_quota": 23
+        }
+      }
+    },
+    "reject": {
+      "label": "reject_new",
+      "policy": "reject_new",
+      "end_tick": 630,
+      "drained": true,
+      "class_metrics": {
+        "short": {
+          "traffic": "short",
+          "arrivals": 1266,
+          "admitted": 1045,
+          "completed": 1045,
+          "rejected": 221,
+          "unfinished": 0,
+          "rejection_rate": 0.1746,
+          "reject_reasons": {
+            "quota_budget_exhausted": 221
+          },
+          "latency_ticks": {
+            "count": 1045,
+            "mean": 2.65,
+            "p50": 3.0,
+            "p95": 4.0,
+            "p99": 5.0,
+            "max": 8
+          },
+          "queue_wait_ticks": {
+            "count": 1045,
+            "mean": 0.05,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 2.0,
+            "max": 5
+          },
+          "service_ticks": {
+            "count": 1045,
+            "mean": 2.6,
+            "p50": 3.0,
+            "p95": 4.0,
+            "p99": 4.0,
+            "max": 4
+          },
+          "waited_over_10_ticks": 0
+        },
+        "long": {
+          "traffic": "long",
+          "arrivals": 101,
+          "admitted": 73,
+          "completed": 73,
+          "rejected": 28,
+          "unfinished": 0,
+          "rejection_rate": 0.2772,
+          "reject_reasons": {
+            "quota_budget_exhausted": 28
+          },
+          "latency_ticks": {
+            "count": 73,
+            "mean": 39.23,
+            "p50": 39.0,
+            "p95": 57.79999999999998,
+            "p99": 59.0,
+            "max": 59
+          },
+          "queue_wait_ticks": {
+            "count": 73,
+            "mean": 0.48,
+            "p50": 0.0,
+            "p95": 1.1999999999999744,
+            "p99": 12.400000000000006,
+            "max": 16
+          },
+          "service_ticks": {
+            "count": 73,
+            "mean": 38.75,
+            "p50": 39.0,
+            "p95": 57.0,
+            "p99": 59.0,
+            "max": 59
+          },
+          "waited_over_10_ticks": 2
+        }
+      },
+      "accounting": {
+        "cap_initial_mcpu": 8000,
+        "cap_after_mcpu": 5000,
+        "cut_at": 200,
+        "end_tick": 630,
+        "demand_peak_mcpu": 8000,
+        "demand_over_cap_tick_points": 6,
+        "demand_max_excess_mcpu": 2000,
+        "accounting_overcommit_tick_points": 421,
+        "accounting_max_overcommit_mcpu": 3000,
+        "demand_converge_tick": 206,
+        "accounting_converge_tick": null,
+        "loan_total_at_end_mcpu": 5000,
+        "committed_at_end_mcpu": 8000,
+        "snapshot_converged": false,
+        "active_block_codes_at_end": [
+          "cap_transient_overcommit"
+        ],
+        "coordinator_block_counts": {
+          "no_free_quota": 23,
+          "reject_policy_armed": 2,
+          "quota_budget_exhausted": 249
+        },
+        "final_pools": [
+          {
+            "pool_id": "api.short",
+            "container": "api",
+            "phase": "short_burst",
+            "kind": "elastic_immediate",
+            "min_workers": 3,
+            "max_workers": 14,
+            "share_mcpu": 500,
+            "alive": 8,
+            "idle": 8,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 5,
+            "loan_threads": 5,
+            "loan_mcpu": 2500,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          },
+          {
+            "pool_id": "batch.long",
+            "container": "batch",
+            "phase": "long_steady",
+            "kind": "drain_only",
+            "min_workers": 3,
+            "max_workers": 8,
+            "share_mcpu": 500,
+            "alive": 8,
+            "idle": 8,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 5,
+            "loan_threads": 5,
+            "loan_mcpu": 2500,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          }
+        ]
+      },
+      "cut_decision": {
+        "now": 200,
+        "old_cap_mcpu": 8000,
+        "cap_mcpu": 5000,
+        "policy": "reject_new",
+        "effective_floors_mcpu": {
+          "api": 1500,
+          "batch": 1500
+        },
+        "targets": {
+          "api.short": 5,
+          "batch.long": 5
+        },
+        "actions": [],
+        "blocks": [
+          {
+            "code": "reject_policy_armed",
+            "message": "reject-new armed for pool api.short: keep 8 threads; new tasks admitted only while running < budget 5 workers (new cap 5000 mCPU)",
+            "now": 200,
+            "details": {
+              "pool_id": "api.short",
+              "budget_workers": 5,
+              "alive_workers": 8,
+              "running_workers": 8,
+              "new_cap_mcpu": 5000
+            }
+          },
+          {
+            "code": "reject_policy_armed",
+            "message": "reject-new armed for pool batch.long: keep 8 threads; new tasks admitted only while running < budget 5 workers (new cap 5000 mCPU)",
+            "now": 200,
+            "details": {
+              "pool_id": "batch.long",
+              "budget_workers": 5,
+              "alive_workers": 8,
+              "running_workers": 8,
+              "new_cap_mcpu": 5000
+            }
+          },
+          {
+            "code": "cap_transient_overcommit",
+            "message": "committed quota 8000 mCPU exceeds cap 5000 mCPU by 3000 mCPU (in-flight tasks / threads draining)",
+            "now": 200,
+            "details": {
+              "cap_mcpu": 5000,
+              "floor_total_mcpu": 3000,
+              "loan_total_mcpu": 5000,
+              "committed_mcpu": 8000,
+              "ledger_free_mcpu": -3000,
+              "overcommit_mcpu": 3000
+            }
+          }
+        ],
+        "converged_now": false
+      },
+      "final_snapshot": {
+        "now": 630,
+        "cap_mcpu": 5000,
+        "floor_total_requested_mcpu": 3000,
+        "floor_total_effective_mcpu": 3000,
+        "loan_total_mcpu": 5000,
+        "committed_mcpu": 8000,
+        "ledger_free_mcpu": -3000,
+        "overcommit_mcpu": 3000,
+        "converged": false,
+        "containers": [
+          {
+            "container": "api",
+            "floor_requested_mcpu": 1500,
+            "floor_effective_mcpu": 1500,
+            "loan_held_mcpu": 2500,
+            "loan_threads": 5,
+            "effective_quota_mcpu": 4000,
+            "running_demand_mcpu": 0,
+            "pools": [
+              "api.short"
+            ]
+          },
+          {
+            "container": "batch",
+            "floor_requested_mcpu": 1500,
+            "floor_effective_mcpu": 1500,
+            "loan_held_mcpu": 2500,
+            "loan_threads": 5,
+            "effective_quota_mcpu": 4000,
+            "running_demand_mcpu": 0,
+            "pools": [
+              "batch.long"
+            ]
+          }
+        ],
+        "pools": [
+          {
+            "pool_id": "api.short",
+            "container": "api",
+            "phase": "short_burst",
+            "kind": "elastic_immediate",
+            "min_workers": 3,
+            "max_workers": 14,
+            "share_mcpu": 500,
+            "alive": 8,
+            "idle": 8,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 5,
+            "loan_threads": 5,
+            "loan_mcpu": 2500,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          },
+          {
+            "pool_id": "batch.long",
+            "container": "batch",
+            "phase": "long_steady",
+            "kind": "drain_only",
+            "min_workers": 3,
+            "max_workers": 8,
+            "share_mcpu": 500,
+            "alive": 8,
+            "idle": 8,
+            "running": 0,
+            "queued": 0,
+            "pending_exit": 0,
+            "target_workers": 5,
+            "loan_threads": 5,
+            "loan_mcpu": 2500,
+            "running_demand_mcpu": 0,
+            "drain_eta_ticks": null,
+            "compressibility": "immediate",
+            "blocks": []
+          }
+        ],
+        "active_blocks": [
+          {
+            "code": "cap_transient_overcommit",
+            "message": "committed quota 8000 mCPU exceeds cap 5000 mCPU by 3000 mCPU (in-flight tasks / threads draining)",
+            "now": 630,
+            "details": {
+              "cap_mcpu": 5000,
+              "floor_total_mcpu": 3000,
+              "loan_total_mcpu": 5000,
+              "committed_mcpu": 8000,
+              "ledger_free_mcpu": -3000,
+              "overcommit_mcpu": 3000
+            }
+          }
+        ],
+        "block_counts": {
+          "no_free_quota": 23,
+          "reject_policy_armed": 2,
+          "quota_budget_exhausted": 249
+        }
+      }
+    }
+  },
+  "block_catalog": [
+    {
+      "code": "queued",
+      "layer": "准入",
+      "meaning": "任务已进入池队列，等待空闲 worker"
+    },
+    {
+      "code": "queue_full",
+      "layer": "准入",
+      "meaning": "池队列达到 queue_max，任务被拒绝"
+    },
+    {
+      "code": "no_free_quota",
+      "layer": "记账",
+      "meaning": "账本无足够空闲额度开设新的线程贷款"
+    },
+    {
+      "code": "quota_budget_exhausted",
+      "layer": "拒绝策略",
+      "meaning": "REJECT_NEW 下池内 running 数已达新配额预算，新任务被拒绝"
+    },
+    {
+      "code": "admission_rejected",
+      "layer": "拒绝策略",
+      "meaning": "预算尚有余额但没有空闲保留线程，且该策略不增长池"
+    },
+    {
+      "code": "reject_policy_armed",
+      "layer": "配额变更",
+      "meaning": "配额下调后 REJECT_NEW 已按目标 worker 数武装每池预算（决策通告）"
+    },
+    {
+      "code": "floor_headroom_insufficient",
+      "layer": "保底",
+      "meaning": "即使不考虑在途贷款，新保底总额也超过 Pod 上限"
+    },
+    {
+      "code": "loan_encumbered",
+      "layer": "保底",
+      "meaning": "保底增配被存活借额线程的贷款占用阻塞，明细列出线程 id"
+    },
+    {
+      "code": "floor_oversubscribed",
+      "layer": "保底",
+      "meaning": "配置保底之和超过新上限，按最大余数法比例降级"
+    },
+    {
+      "code": "shrink_immediate",
+      "layer": "缩线程",
+      "meaning": "空闲（优先借额）线程已当场退出，贷款同步释放"
+    },
+    {
+      "code": "shrink_drain_pending",
+      "layer": "缩线程",
+      "meaning": "忙线程被标记 retire_after_task，需等当前任务结束后退出，附 ETA"
+    },
+    {
+      "code": "cap_transient_overcommit",
+      "layer": "全局",
+      "meaning": "已承诺额度（保底+在途贷款）瞬时超过新上限，处于排空窗口"
+    },
+    {
+      "code": "invalid_quota",
+      "layer": "配置",
+      "meaning": "非法配额（如负数/非正额度）"
+    },
+    {
+      "code": "unknown_container",
+      "layer": "配置",
+      "meaning": "引用了未注册的容器"
+    },
+    {
+      "code": "unknown_pool",
+      "layer": "配置",
+      "meaning": "任务引用了未注册的线程池"
+    }
+  ]
+}
